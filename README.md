@@ -59,8 +59,8 @@ machcms
   schema expose <coll> <actions>        mark exposed by the daemon (actions: read,create)
   schema unexpose <coll>
   data create <coll> <field=value>…     insert, validated against the schema
-  data list <coll> | get <coll> <id>
-  data delete <coll> <field> <value>
+  data list <coll> | get <coll> <id>    get/delete address a document by its _id
+  data delete <coll> <id>
   role add <name> | role list
   grant <role> <coll> <actions>         permission: role -> collection -> actions
   user add <username> <role>            -> a bearer token; user list
@@ -94,10 +94,9 @@ Built on machin's [`framework/mongo.src` + `bson.src`](https://github.com/javimo
 A working foundation, honest about its edges:
 - The daemon uses one shared Mongo connection (fine sequentially; a connection pool —
   as the Postgres/Redis drivers have — would make it concurrency-safe under load).
-- `find`/`get`/permission lookups scan the collection (no server-side filter yet);
-  great for config-scale data, not for millions of rows.
-- `data delete` matches a `field value` (the driver can't yet build an ObjectId from a
-  hex string to delete by `_id`).
+- `data get`/`delete` address a document by its `_id` (the driver builds an ObjectId
+  from the hex), but `list`/permission lookups still scan the collection (no
+  server-side filter yet) — great for config-scale data, not for millions of rows.
 - Users carry a bearer token, not a password hash.
 
 Built with [machin](https://github.com/javimosch/machin) · part of

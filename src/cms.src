@@ -207,14 +207,15 @@ func data_list(args) {
 
 func data_get(args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: data get <collection> <id>") }
-    d := find_by(args[0], "_id", args[1])
+    d := mongo_find_by_id(cfg_db(), args[0], args[1])
     if d == "" { out_err(90, "not_found", "no document " + args[1] + " in " + args[0]) }
     out_ok(d)
 }
 
 func data_delete(args) {
-    if len(args) < 3 { out_err(80, "bad_args", "usage: data delete <collection> <field> <value>") }
-    n := del_by(args[0], args[1], args[2])
+    if len(args) < 2 { out_err(80, "bad_args", "usage: data delete <collection> <id>") }
+    n := mongo_delete_by_id(cfg_db(), args[0], args[1])
+    if n == 0 { out_err(90, "not_found", "no document " + args[1] + " in " + args[0]) }
     out_ok("{\"deleted\":" + str(n) + "}")
 }
 
