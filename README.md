@@ -92,8 +92,9 @@ Built on machin's [`framework/mongo.src` + `bson.src`](https://github.com/javimo
 ## v1 scope
 
 A working foundation, honest about its edges:
-- The daemon uses one shared Mongo connection (fine sequentially; a connection pool —
-  as the Postgres/Redis drivers have — would make it concurrency-safe under load).
+- The daemon is **concurrency-safe**: it serves each request on a connection from a
+  Mongo **pool** (8 connections), so parallel API requests never interleave — verified
+  at 50 concurrent read+create requests.
 - `data get`/`delete` address a document by its `_id` (the driver builds an ObjectId
   from the hex), but `list`/permission lookups still scan the collection (no
   server-side filter yet) — great for config-scale data, not for millions of rows.

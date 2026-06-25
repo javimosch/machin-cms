@@ -41,17 +41,16 @@ func unq(s) (r) {
 
 func cfg_db() (d) { d = env("MACHCMS_DB")  if d == "" { d = "machcms" } }
 
+func cfg_host() (h) { h = env("MACHCMS_MONGO_HOST")  if h == "" { h = "127.0.0.1" } }
+func cfg_port() (p) { p = 27017  pe := env("MACHCMS_MONGO_PORT")  if pe != "" { p = parse_int(pe) } }
+func cfg_user() (u) { u = env("MACHCMS_MONGO_USER") }
+func cfg_pass() (p) { p = env("MACHCMS_MONGO_PASS") }
+
 func db_connect() {
-    h := env("MACHCMS_MONGO_HOST")
-    if h == "" { h = "127.0.0.1" }
-    p := 27017
-    pe := env("MACHCMS_MONGO_PORT")
-    if pe != "" { p = parse_int(pe) }
-    mongo_connect(h, p)
-    u := env("MACHCMS_MONGO_USER")
-    if u != "" {
-        if mongo_auth("admin", u, env("MACHCMS_MONGO_PASS")) == 0 {
-            out_err(100, "auth_failed", "MongoDB authentication failed for user " + u)
+    mongo_connect(cfg_host(), cfg_port())
+    if cfg_user() != "" {
+        if mongo_auth("admin", cfg_user(), cfg_pass()) == 0 {
+            out_err(100, "auth_failed", "MongoDB authentication failed for user " + cfg_user())
         }
     }
 }
@@ -358,8 +357,53 @@ func bearer(req) (tok) {
     if has_prefix(a, "Bearer ") { tok = substr(a, 7, len(a)) }
 }
 
+// ---- pooled lookups: the daemon serves each request on its OWN acquired connection
+// (machweb runs each request in its own goroutine), so these take the connection. ----
+
+func find_by_c(c, coll, field, val) (doc) {
+    doc = ""
+    arr := mfindall(c, cfg_db(), coll)
+    i := 0
+    more := 1
+    while more == 1 {
+        d, e := json_get(arr, "[" + str(i) + "]")
+        if e != "" { more = 0 } else {
+            fv, _ := json_get(d, "." + field)
+            if unq(fv) == val { doc = d  more = 0 } else { i = i + 1 }
+        }
+    }
+}
+func find_by_two_c(c, coll, f1, v1, f2, v2) (doc) {
+    doc = ""
+    arr := mfindall(c, cfg_db(), coll)
+    i := 0
+    more := 1
+    while more == 1 {
+        d, e := json_get(arr, "[" + str(i) + "]")
+        if e != "" { more = 0 } else {
+            a, _ := json_get(d, "." + f1)
+            b, _ := json_get(d, "." + f2)
+            if unq(a) == v1 { if unq(b) == v2 { doc = d  more = 0 } }
+            if doc == "" { i = i + 1 }
+        }
+    }
+}
+func schema_get_c(c, coll) (doc) { doc = find_by_c(c, "_schemas", "name", coll) }
+func allowed_c(c, token, coll, action) (yes) {
+    yes = 0
+    u := find_by_c(c, "users", "token", token)
+    if u == "" { return }
+    rv, _ := json_get(u, ".role")
+    role := unq(rv)
+    if role == "admin" { yes = 1  return }
+    perm := find_by_two_c(c, "permissions", "role", role, "collection", coll)
+    if perm == "" { return }
+    av, _ := json_get(perm, ".actions")
+    if contains("," + unq(av) + ",", "," + action + ",") { yes = 1 }
+}
+
 // the REST API: /api/<collection> (GET list, POST create) for EXPOSED collections,
-// gated by the bearer token's role permissions.
+// gated by the bearer token's role permissions. Each request uses a pooled connection.
 func api_handler(req) (res) {
     if req.path == "/_health" { res = ok_json("{\"ok\":true,\"status\":\"running\"}")  return }
     if req.path == "/_shutdown" { exit(0) }              // the daemon stops here (no reply)
@@ -367,26 +411,28 @@ func api_handler(req) (res) {
         coll := substr(req.path, 5, len(req.path))
         qi := index(coll, "?")
         if qi >= 0 { coll = substr(coll, 0, qi) }
-        s := schema_get(coll)
-        if s == "" { res = not_found()  return }
+        c := mongo_acquire()
+        s := schema_get_c(c, coll)
+        if s == "" { mongo_release(c)  res = not_found()  return }
         ev, _ := json_get(s, ".exposed")
-        if parse_int(ev) == 0 { res = not_found()  return }
+        if parse_int(ev) == 0 { mongo_release(c)  res = not_found()  return }
         tok := bearer(req)
         if req.method == "POST" {
-            if allowed(tok, coll, "create") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
+            if allowed_c(c, tok, coll, "create") == 0 { mongo_release(c)  res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
             fv, _ := json_get(s, ".fields")
             kvs := []string{}
-            for _, part := range split(req.body, "&") {
-                kvs = append(kvs, replace(part, "=", "="))
-            }
+            for _, part := range split(req.body, "&") { kvs = append(kvs, part) }
             doc, em := build_doc(unq(fv), kvs)
-            if em != "" { res = bad_request("{\"error\":\"" + jesc(em) + "\"}")  return }
-            mongo_insert_one(cfg_db(), coll, doc)
+            if em != "" { mongo_release(c)  res = bad_request("{\"error\":\"" + jesc(em) + "\"}")  return }
+            mins(c, cfg_db(), coll, doc)
+            mongo_release(c)
             res = ok_json("{\"created\":1}")
             return
         }
-        if allowed(tok, coll, "read") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
-        res = ok_json(mongo_find_all(cfg_db(), coll))
+        if allowed_c(c, tok, coll, "read") == 0 { mongo_release(c)  res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
+        out := mfindall(c, cfg_db(), coll)
+        mongo_release(c)
+        res = ok_json(out)
         return
     }
     res = not_found()
@@ -395,8 +441,8 @@ func api_handler(req) (res) {
 func cmd_serve(args) {
     port := 7700
     if len(args) >= 1 { port = parse_int(args[0]) }
-    db_connect()
-    eprint("{\"event\":\"serving\",\"port\":" + str(port) + ",\"db\":\"" + cfg_db() + "\"}")
+    mongo_pool_init(8, cfg_host(), cfg_port(), cfg_user(), cfg_pass())   // a pool, not one connection
+    eprint("{\"event\":\"serving\",\"port\":" + str(port) + ",\"db\":\"" + cfg_db() + "\",\"pool\":8}")
     serve(port, func(req) { return api_handler(req) })
 }
 
