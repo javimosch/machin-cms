@@ -118,12 +118,14 @@ SQLite builtins, and [`machweb.src`](https://github.com/javimosch/machin/blob/ma
 ## v1 scope
 
 A working foundation, honest about its edges:
-- The daemon is **concurrency-safe across all backends**: store access is guarded by a
-  serializing lock, so parallel API requests never corrupt a shared connection. (Per-
-  backend connection pools — Postgres/Redis/Mongo have them — would add parallelism;
-  the lock buys uniform correctness across sqlite/mysql/mongo first.)
-- `list`/`find`/permission lookups scan the collection (no server-side filter yet) —
-  great for config-scale data, not for millions of rows.
+- The daemon is **pooled and parallel across all backends**: it opens a pool of 8
+  connections (8 sqlite handles / 8 mysql / 8 mongo) and serves each request on its own,
+  so parallel API requests run concurrently — verified at 40 concurrent read+create
+  requests on SQLite, MySQL, and MongoDB. (SQLite uses WAL + a busy-timeout for
+  concurrent readers + graceful writer serialization.)
+- `get`/`find`/permission lookups **push the filter down to the backend** (a `WHERE _id`/
+  field clause, or a Mongo filter) — no full-collection scans. `list` still returns the
+  whole collection (paginate it next).
 - MySQL uses `mysql_native_password` (text protocol); users carry a bearer token, not a
   password hash.
 

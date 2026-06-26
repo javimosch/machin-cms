@@ -1,17 +1,20 @@
-// store.src — the storage abstraction that makes machin-cms database-agnostic.
-// One uniform interface over three backends, chosen by MACHCMS_STORE:
-//   sqlite (default) · mysql · mongo
+// store.src — the database-agnostic storage layer for machin-cms, over SQLite, MySQL,
+// or MongoDB (MACHCMS_STORE). A collection is a TABLE (sqlite/mysql, columns from the
+// schema) or a COLLECTION (mongo); every document gets a uniform string _id.
 //
-// A collection is a TABLE (sqlite/mysql, columns from the schema) or a COLLECTION
-// (mongo). Every document carries a string `_id` generated here (uniform across
-// backends — no ObjectId special-casing). All three backends already return JSON
-// rows, so store_all() is uniform and the CMS's scan-based lookups work unchanged.
-//
-// Config: MACHCMS_STORE, MACHCMS_DB (db name / sqlite file), MACHCMS_HOST,
-// MACHCMS_PORT, MACHCMS_USER, MACHCMS_PASS.
+// Connection-pooled and handle-based: a StoreConn wraps the active backend's
+// connection, store_pool_init/acquire/release give the daemon real parallelism, and
+// store_find/find2 push the filter down to the backend (indexed lookups, not scans).
+// All ops take a StoreConn. Config: MACHCMS_STORE, MACHCMS_DB (db name / sqlite file),
+// MACHCMS_HOST, MACHCMS_PORT, MACHCMS_USER, MACHCMS_PASS.
 
-var store_be = ""        // active backend
-var store_sq = 0         // sqlite handle
+// A StoreConn carries the active backend tag, the connection fd/handle, and a shared
+// read-buffer box. mysql/mongo wrap (fd, buf) into their driver handle on demand (the
+// box persists across calls); sqlite uses fd as its db handle (buf unused).
+type StoreConn struct { be string  fd int  buf []bytes }
+
+func store_my(c) (m) { m = MySQLConn{fd: c.fd, buf: c.buf} }
+func store_mo(c) (m) { m = MongoConn{fd: c.fd, buf: c.buf} }
 
 func store_kind() (k) { k = env("MACHCMS_STORE")  if k == "" { k = "sqlite" } }
 func store_dbname() (d) { d = env("MACHCMS_DB")  if d == "" { d = "machcms" } }
@@ -20,29 +23,64 @@ func store_user() (u) { u = env("MACHCMS_USER") }
 func store_pass() (p) { p = env("MACHCMS_PASS") }
 func store_port(def) (p) { p = def  pe := env("MACHCMS_PORT")  if pe != "" { p = parse_int(pe) } }
 
-// store_open connects the chosen backend. Returns "" on success or an error message.
-func store_open() (errmsg) {
+// store_open_one opens one connection of the active backend -> (its fd/handle, errmsg).
+func store_open_one() (h, errmsg) {
     errmsg = ""
-    store_be = store_kind()
-    if store_be == "sqlite" {
+    h = 0
+    b := store_kind()
+    if b == "sqlite" {
         f := env("MACHCMS_DB")
         if f == "" { f = "machcms.db" }
-        store_sq = sqlite_open(f)
+        h = sqlite_open(f)
+        bt := sqlite_exec(h, "PRAGMA busy_timeout=5000")     // serialize writers gracefully
+        wal := sqlite_exec(h, "PRAGMA journal_mode=WAL")     // concurrent readers
     }
-    if store_be == "mysql" {
-        if mysql_connect(store_host(), store_port(3306), store_user(), store_pass(), store_dbname()) == 0 {
-            errmsg = "mysql connect/auth failed"
-        }
+    if b == "mysql" {
+        mc, ok := myopen(store_host(), store_port(3306), store_user(), store_pass(), store_dbname())
+        if ok == 0 { errmsg = "mysql connect/auth failed" }
+        h = mc.fd
     }
-    if store_be == "mongo" {
-        mongo_connect(store_host(), store_port(27017))
+    if b == "mongo" {
+        gc := mongo_attach(dial(store_host(), store_port(27017)))
         if store_user() != "" {
-            if mongo_auth("admin", store_user(), store_pass()) == 0 { errmsg = "mongo auth failed" }
+            if mauth(gc, "admin", store_user(), store_pass()) == 0 { errmsg = "mongo auth failed" }
         }
+        h = gc.fd
     }
 }
 
-// ---- helpers ----
+// store_wrap turns a pooled fd/handle into a StoreConn (with a fresh buffer box).
+func store_wrap(h) (c) {
+    bx := []bytes{}
+    bx = append(bx, bytes(""))
+    c = StoreConn{be: store_kind(), fd: h, buf: bx}
+}
+func store_fd(c) (h) { h = c.fd }
+
+// ---- pool + single connection ----
+
+var store_pool = make(chan int)
+
+func store_pool_init(n) (errmsg) {
+    errmsg = ""
+    i := 0
+    while i < n {
+        h, em := store_open_one()
+        if em != "" { errmsg = em }
+        store_pool <- h
+        i = i + 1
+    }
+}
+func store_acquire() (c) { c = store_wrap(<-store_pool) }
+func store_release(c) { store_pool <- store_fd(c) }
+
+func store_connect() (c, errmsg) {
+    h, em := store_open_one()
+    errmsg = em
+    c = store_wrap(h)
+}
+
+// ---- schema helpers ----
 
 func store_field_type(fieldspec, key) (t) {
     t = ""
@@ -53,44 +91,42 @@ func store_field_type(fieldspec, key) (t) {
         }
     }
 }
-
 func store_coltype(t) (ct) {
     ct = "TEXT"
-    if t == "int" { ct = "INTEGER"  if store_be == "mysql" { ct = "BIGINT" } }
-    if t == "float" { ct = "REAL"  if store_be == "mysql" { ct = "DOUBLE" } }
-    if t == "bool" { ct = "INTEGER"  if store_be == "mysql" { ct = "TINYINT" } }
+    if t == "int" { ct = "INTEGER"  if store_kind() == "mysql" { ct = "BIGINT" } }
+    if t == "float" { ct = "REAL"  if store_kind() == "mysql" { ct = "DOUBLE" } }
+    if t == "bool" { ct = "INTEGER"  if store_kind() == "mysql" { ct = "TINYINT" } }
+}
+func sql_esc(s) (r) { r = replace(s, "'", "''") }
+
+func store_sql(c, q) {
+    if c.be == "sqlite" { r := sqlite_exec(c.fd, q) }
+    if c.be == "mysql" { r := myx(store_my(c), q) }
 }
 
-func store_sql(q) {
-    if store_be == "sqlite" { r := sqlite_exec(store_sq, q) }
-    if store_be == "mysql" { r := mysql_exec(q) }
-}
-
-// store_create makes a collection (a table for sql backends; a no-op for mongo).
-func store_create(coll, fieldspec) {
-    if store_be == "mongo" { return }
+func store_create(c, coll, fieldspec) {
+    if c.be == "mongo" { return }
     cols := "_id TEXT PRIMARY KEY"
-    if store_be == "mysql" { cols = "_id VARCHAR(64) PRIMARY KEY" }
+    if c.be == "mysql" { cols = "_id VARCHAR(64) PRIMARY KEY" }
     for _, part := range split(fieldspec, ",") {
         ci := index(part, ":")
         if ci > 0 {
-            name := substr(part, 0, ci)
-            cols = cols + ", " + name + " " + store_coltype(substr(part, ci + 1, len(part)))
+            cols = cols + ", " + substr(part, 0, ci) + " " + store_coltype(substr(part, ci + 1, len(part)))
         }
     }
-    store_sql("CREATE TABLE IF NOT EXISTS " + coll + " (" + cols + ")")
+    store_sql(c, "CREATE TABLE IF NOT EXISTS " + coll + " (" + cols + ")")
 }
 
-func store_drop(coll) {
-    if store_be == "mongo" { mongo_drop(store_dbname(), coll)  return }
-    store_sql("DROP TABLE IF EXISTS " + coll)
+func store_drop(c, coll) {
+    if c.be == "mongo" { mdrop(store_mo(c), store_dbname(), coll)  return }
+    store_sql(c, "DROP TABLE IF EXISTS " + coll)
 }
 
-// store_insert inserts a document (keys/vals are parallel; types come from fieldspec)
-// with a freshly generated string _id, which it returns.
-func store_insert(coll, fieldspec, keys, vals) (id) {
+// ---- write ----
+
+func store_insert(c, coll, fieldspec, keys, vals) (id) {
     id = to_hex(rand_bytes(12))
-    if store_be == "mongo" {
+    if c.be == "mongo" {
         d := bson_str(bson_new(), "_id", id)
         i := 0
         while i < len(keys) {
@@ -101,10 +137,10 @@ func store_insert(coll, fieldspec, keys, vals) (id) {
             if t == "string" { d = bson_str(d, keys[i], vals[i]) }
             i = i + 1
         }
-        mongo_insert_one(store_dbname(), coll, bson_finish(d))
+        ok := mins(store_mo(c), store_dbname(), coll, bson_finish(d))
         return
     }
-    if store_be == "sqlite" {
+    if c.be == "sqlite" {
         cols := "_id"
         ph := "?"
         params := []string{}
@@ -116,10 +152,9 @@ func store_insert(coll, fieldspec, keys, vals) (id) {
             params = append(params, vals[i])
             i = i + 1
         }
-        r := sqlite_exec(store_sq, "INSERT INTO " + coll + " (" + cols + ") VALUES (" + ph + ")", params)
+        r := sqlite_exec(c.fd, "INSERT INTO " + coll + " (" + cols + ") VALUES (" + ph + ")", params)
         return
     }
-    // mysql: build typed value list (numbers raw, strings quoted+escaped)
     cols := "_id"
     vlist := "'" + id + "'"
     i := 0
@@ -136,56 +171,65 @@ func store_insert(coll, fieldspec, keys, vals) (id) {
         }
         i = i + 1
     }
-    mysql_exec("INSERT INTO " + coll + " (" + cols + ") VALUES (" + vlist + ")")
+    a := myx(store_my(c), "INSERT INTO " + coll + " (" + cols + ") VALUES (" + vlist + ")")
 }
 
-// store_all returns every document of a collection as a JSON-array string.
-func store_all(coll) (j) {
+// ---- read ----
+
+func store_all(c, coll) (j) {
     j = "[]"
-    if store_be == "sqlite" { j = sqlite_query(store_sq, "SELECT * FROM " + coll) }
-    if store_be == "mysql" { j = mysql_query("SELECT * FROM " + coll) }
-    if store_be == "mongo" { j = mongo_find_all(store_dbname(), coll) }
+    if c.be == "sqlite" { j = sqlite_query(c.fd, "SELECT * FROM " + coll) }
+    if c.be == "mysql" { j = myq(store_my(c), "SELECT * FROM " + coll) }
+    if c.be == "mongo" { j = mfindall(store_mo(c), store_dbname(), coll) }
     if j == "" { j = "[]" }
 }
 
-func store_get(coll, id) (doc) {
-    doc = ""
+// store_find returns the first doc where field == val (filter pushed to the backend).
+func store_find(c, coll, field, val) (doc) {
     arr := "[]"
-    if store_be == "sqlite" { arr = sqlite_query(store_sq, "SELECT * FROM " + coll + " WHERE _id = ?", []string{id}) }
-    if store_be == "mysql" { arr = mysql_query("SELECT * FROM " + coll + " WHERE _id = '" + mysql_escape(id) + "'") }
-    if store_be == "mongo" { arr = mongo_find(store_dbname(), coll, bson_finish(bson_str(bson_new(), "_id", id))) }
+    if c.be == "sqlite" { arr = sqlite_query(c.fd, "SELECT * FROM " + coll + " WHERE " + field + " = ?", []string{val}) }
+    if c.be == "mysql" { arr = myq(store_my(c), "SELECT * FROM " + coll + " WHERE " + field + " = '" + mysql_escape(val) + "'") }
+    if c.be == "mongo" { arr = mfind(store_mo(c), store_dbname(), coll, bson_finish(bson_str(bson_new(), field, val))) }
+    doc = ""
     d, e := json_get(arr, "[0]")
     if e == "" { doc = d }
 }
 
-func store_delete(coll, id) (n) {
+func store_find2(c, coll, f1, v1, f2, v2) (doc) {
+    arr := "[]"
+    if c.be == "sqlite" { arr = sqlite_query(c.fd, "SELECT * FROM " + coll + " WHERE " + f1 + " = ? AND " + f2 + " = ?", []string{v1, v2}) }
+    if c.be == "mysql" { arr = myq(store_my(c), "SELECT * FROM " + coll + " WHERE " + f1 + " = '" + mysql_escape(v1) + "' AND " + f2 + " = '" + mysql_escape(v2) + "'") }
+    if c.be == "mongo" { arr = mfind(store_mo(c), store_dbname(), coll, bson_finish(bson_str(bson_str(bson_new(), f1, v1), f2, v2))) }
+    doc = ""
+    d, e := json_get(arr, "[0]")
+    if e == "" { doc = d }
+}
+
+func store_get(c, coll, id) (doc) { doc = store_find(c, coll, "_id", id) }
+
+// ---- delete ----
+
+func store_delete(c, coll, id) (n) {
     n = 0
-    if store_be == "sqlite" {
-        if store_get(coll, id) != "" {
-            r := sqlite_exec(store_sq, "DELETE FROM " + coll + " WHERE _id = ?", []string{id})
+    if c.be == "sqlite" {
+        if store_get(c, coll, id) != "" {
+            r := sqlite_exec(c.fd, "DELETE FROM " + coll + " WHERE _id = ?", []string{id})
             n = 1
         }
     }
-    if store_be == "mysql" { n = mysql_exec("DELETE FROM " + coll + " WHERE _id = '" + mysql_escape(id) + "'") }
-    if store_be == "mongo" { n = mongo_delete(store_dbname(), coll, bson_finish(bson_str(bson_new(), "_id", id))) }
+    if c.be == "mysql" { n = myx(store_my(c), "DELETE FROM " + coll + " WHERE _id = '" + mysql_escape(id) + "'") }
+    if c.be == "mongo" { n = mdel(store_mo(c), store_dbname(), coll, bson_finish(bson_str(bson_new(), "_id", id))) }
 }
 
-// store_delete_field deletes documents where field == val (for upserts).
-func store_delete_field(coll, field, val) {
-    if store_be == "mongo" {
-        d := mongo_delete(store_dbname(), coll, bson_finish(bson_str(bson_new(), field, val)))
-        return
-    }
-    store_sql("DELETE FROM " + coll + " WHERE " + field + " = '" + sql_esc(val) + "'")
+func store_delete_field(c, coll, field, val) {
+    if c.be == "mongo" { d := mdel(store_mo(c), store_dbname(), coll, bson_finish(bson_str(bson_new(), field, val)))  return }
+    store_sql(c, "DELETE FROM " + coll + " WHERE " + field + " = '" + sql_esc(val) + "'")
 }
-
-func store_delete_field2(coll, f1, v1, f2, v2) {
-    if store_be == "mongo" {
+func store_delete_field2(c, coll, f1, v1, f2, v2) {
+    if c.be == "mongo" {
         q := bson_str(bson_str(bson_new(), f1, v1), f2, v2)
-        d := mongo_delete(store_dbname(), coll, bson_finish(q))
+        d := mdel(store_mo(c), store_dbname(), coll, bson_finish(q))
         return
     }
-    store_sql("DELETE FROM " + coll + " WHERE " + f1 + " = '" + sql_esc(v1) + "' AND " + f2 + " = '" + sql_esc(v2) + "'")
+    store_sql(c, "DELETE FROM " + coll + " WHERE " + f1 + " = '" + sql_esc(v1) + "' AND " + f2 + " = '" + sql_esc(v2) + "'")
 }
-
-func sql_esc(s) (r) { r = replace(s, "'", "''") }

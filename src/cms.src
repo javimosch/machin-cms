@@ -1,13 +1,11 @@
 // machin-cms — an agent-first, DATABASE-AGNOSTIC headless CMS in pure MFL. Define
-// collection schemas, CRUD data, manage RBAC, and expose collections through a REST
-// API daemon — over SQLite, MySQL, or MongoDB (pick with MACHCMS_STORE; the data layer
-// is framework/store.src). A CLI-based, agent-first Strapi-lite.
+// schemas, CRUD data, manage RBAC, and expose collections through a REST API daemon —
+// over SQLite, MySQL, or MongoDB (MACHCMS_STORE; data layer = framework/store.src,
+// which is connection-pooled with filter pushdown). A CLI-based, agent-first Strapi-lite.
 //
-// Agent-first contract (AGENTS_FRIENDLY_TOOLS.md): stdout = JSON data
-// {"ok":true,"version":"1.0","data":...}; stderr = JSON errors
-// {"ok":false,"error":{code,type,message}}; semantic exit codes (0 · 80-89 input ·
-// 90-99 resource · 100-109 integration · 110-119 internal); non-interactive;
-// `help-json` introspection.
+// Agent-first: stdout = JSON data {"ok":true,"version":"1.0","data":...}; stderr = JSON
+// errors {"ok":false,"error":{code,type,message}}; semantic exit codes (0 · 80-89 input ·
+// 90-99 resource · 100-109 integration · 110-119 internal); non-interactive; help-json.
 
 // ---- output / exit ----
 
@@ -32,61 +30,30 @@ func unq(s) (r) {
     }
 }
 
-// ---- meta-collection schemas + ensure ----
+// ---- meta-collection schemas ----
 
 func fs_schemas() (s) { s = "name:string,fields:string,exposed:int,actions:string" }
 func fs_users() (s) { s = "username:string,role:string,token:string" }
 func fs_roles() (s) { s = "name:string" }
 func fs_perms() (s) { s = "role:string,collection:string,actions:string" }
 
-func ensure_meta() {
-    store_create("_schemas", fs_schemas())
-    store_create("users", fs_users())
-    store_create("roles", fs_roles())
-    store_create("permissions", fs_perms())
-}
-
-// ---- generic lookups (scan store_all; uniform across backends) ----
-
-func find_by(coll, field, val) (doc) {
-    doc = ""
-    arr := store_all(coll)
-    i := 0
-    more := 1
-    while more == 1 {
-        d, e := json_get(arr, "[" + str(i) + "]")
-        if e != "" { more = 0 } else {
-            fv, _ := json_get(d, "." + field)
-            if unq(fv) == val { doc = d  more = 0 } else { i = i + 1 }
-        }
-    }
-}
-func find_by_two(coll, f1, v1, f2, v2) (doc) {
-    doc = ""
-    arr := store_all(coll)
-    i := 0
-    more := 1
-    while more == 1 {
-        d, e := json_get(arr, "[" + str(i) + "]")
-        if e != "" { more = 0 } else {
-            a, _ := json_get(d, "." + f1)
-            b, _ := json_get(d, "." + f2)
-            if unq(a) == v1 { if unq(b) == v2 { doc = d  more = 0 } }
-            if doc == "" { i = i + 1 }
-        }
-    }
+func ensure_meta(c) {
+    store_create(c, "_schemas", fs_schemas())
+    store_create(c, "users", fs_users())
+    store_create(c, "roles", fs_roles())
+    store_create(c, "permissions", fs_perms())
 }
 
 // ---- schema ----
 
-func schema_get(coll) (doc) { doc = find_by("_schemas", "name", coll) }
+func schema_get(c, coll) (doc) { doc = store_find(c, "_schemas", "name", coll) }
 
-func put_schema(name, fields, exposed, actions) {
-    store_delete_field("_schemas", "name", name)
-    store_insert("_schemas", fs_schemas(), []string{"name", "fields", "exposed", "actions"}, []string{name, fields, str(exposed), actions})
+func put_schema(c, name, fields, exposed, actions) {
+    store_delete_field(c, "_schemas", "name", name)
+    store_insert(c, "_schemas", fs_schemas(), []string{"name", "fields", "exposed", "actions"}, []string{name, fields, str(exposed), actions})
 }
 
-func schema_define(args) {
+func schema_define(c, args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: schema define <collection> [field:type ...]") }
     name := args[0]
     fields := ""
@@ -98,42 +65,39 @@ func schema_define(args) {
     }
     exposed := 0
     actions := ""
-    existing := schema_get(name)
+    existing := schema_get(c, name)
     if existing != "" {
         ev, _ := json_get(existing, ".exposed")  exposed = parse_int(unq(ev))
         av, _ := json_get(existing, ".actions")  actions = unq(av)
     }
-    store_create(name, fields)                 // create the backing table (sql) / no-op (mongo)
-    put_schema(name, fields, exposed, actions)
+    store_create(c, name, fields)
+    put_schema(c, name, fields, exposed, actions)
     out_ok("{\"collection\":\"" + name + "\",\"fields\":\"" + fields + "\",\"store\":\"" + store_kind() + "\"}")
 }
 
-func schema_list() { out_ok(store_all("_schemas")) }
-
-func schema_get_cmd(args) {
+func schema_list(c) { out_ok(store_all(c, "_schemas")) }
+func schema_get_cmd(c, args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: schema get <collection>") }
-    s := schema_get(args[0])
+    s := schema_get(c, args[0])
     if s == "" { out_err(90, "not_found", "no schema for collection " + args[0]) }
     out_ok(s)
 }
-
-func schema_expose(args, on) {
+func schema_expose(c, args, on) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: schema expose <collection> <actions>") }
     name := args[0]
-    s := schema_get(name)
+    s := schema_get(c, name)
     if s == "" { out_err(90, "not_found", "no schema for collection " + name) }
     actions := ""
     if on == 1 {
         if len(args) < 2 { actions = "read" } else { actions = args[1] }
     }
     fv, _ := json_get(s, ".fields")
-    put_schema(name, unq(fv), on, actions)
+    put_schema(c, name, unq(fv), on, actions)
     out_ok("{\"collection\":\"" + name + "\",\"exposed\":" + str(on) + ",\"actions\":\"" + actions + "\"}")
 }
 
 // ---- data ----
 
-// parse_kvs validates k=v args against fieldspec -> parallel keys/vals (+ errmsg).
 func parse_kvs(fieldspec, kvs) (keys, vals, errmsg) {
     keys = []string{}
     vals = []string{}
@@ -152,10 +116,10 @@ func parse_kvs(fieldspec, kvs) (keys, vals, errmsg) {
     }
 }
 
-func data_create(args) {
+func data_create(c, args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: data create <collection> <field=value> ...") }
     coll := args[0]
-    s := schema_get(coll)
+    s := schema_get(c, coll)
     if s == "" { out_err(90, "not_found", "no schema for collection " + coll + " (define it first)") }
     fv, _ := json_get(s, ".fields")
     kvs := []string{}
@@ -163,61 +127,60 @@ func data_create(args) {
     while i < len(args) { kvs = append(kvs, args[i])  i = i + 1 }
     keys, vals, em := parse_kvs(unq(fv), kvs)
     if em != "" { out_err(81, "validation", em) }
-    id := store_insert(coll, unq(fv), keys, vals)
+    id := store_insert(c, coll, unq(fv), keys, vals)
     out_ok("{\"collection\":\"" + coll + "\",\"_id\":\"" + id + "\"}")
 }
-
-func data_list(args) {
+func data_list(c, args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: data list <collection>") }
-    out_ok(store_all(args[0]))
+    out_ok(store_all(c, args[0]))
 }
-func data_get(args) {
+func data_get(c, args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: data get <collection> <id>") }
-    d := store_get(args[0], args[1])
+    d := store_get(c, args[0], args[1])
     if d == "" { out_err(90, "not_found", "no document " + args[1] + " in " + args[0]) }
     out_ok(d)
 }
-func data_delete(args) {
+func data_delete(c, args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: data delete <collection> <id>") }
-    n := store_delete(args[0], args[1])
+    n := store_delete(c, args[0], args[1])
     if n == 0 { out_err(90, "not_found", "no document " + args[1] + " in " + args[0]) }
     out_ok("{\"deleted\":" + str(n) + "}")
 }
 
 // ---- RBAC ----
 
-func role_add(args) {
+func role_add(c, args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: role add <name>") }
-    if find_by("roles", "name", args[0]) != "" { out_err(91, "exists", "role already exists: " + args[0]) }
-    store_insert("roles", fs_roles(), []string{"name"}, []string{args[0]})
+    if store_find(c, "roles", "name", args[0]) != "" { out_err(91, "exists", "role already exists: " + args[0]) }
+    store_insert(c, "roles", fs_roles(), []string{"name"}, []string{args[0]})
     out_ok("{\"role\":\"" + args[0] + "\"}")
 }
-func role_list() { out_ok(store_all("roles")) }
+func role_list(c) { out_ok(store_all(c, "roles")) }
 
-func grant(args) {
+func grant(c, args) {
     if len(args) < 3 { out_err(80, "bad_args", "usage: grant <role> <collection> <actions>") }
-    store_delete_field2("permissions", "role", args[0], "collection", args[1])
-    store_insert("permissions", fs_perms(), []string{"role", "collection", "actions"}, []string{args[0], args[1], args[2]})
+    store_delete_field2(c, "permissions", "role", args[0], "collection", args[1])
+    store_insert(c, "permissions", fs_perms(), []string{"role", "collection", "actions"}, []string{args[0], args[1], args[2]})
     out_ok("{\"role\":\"" + args[0] + "\",\"collection\":\"" + args[1] + "\",\"actions\":\"" + args[2] + "\"}")
 }
 
-func user_add(args) {
+func user_add(c, args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: user add <username> <role>") }
-    if find_by("users", "username", args[0]) != "" { out_err(91, "exists", "user already exists: " + args[0]) }
+    if store_find(c, "users", "username", args[0]) != "" { out_err(91, "exists", "user already exists: " + args[0]) }
     token := to_hex(rand_bytes(16))
-    store_insert("users", fs_users(), []string{"username", "role", "token"}, []string{args[0], args[1], token})
+    store_insert(c, "users", fs_users(), []string{"username", "role", "token"}, []string{args[0], args[1], token})
     out_ok("{\"username\":\"" + args[0] + "\",\"role\":\"" + args[1] + "\",\"token\":\"" + token + "\"}")
 }
-func user_list() { out_ok(store_all("users")) }
+func user_list(c) { out_ok(store_all(c, "users")) }
 
-func allowed(token, coll, action) (yes) {
+func allowed(c, token, coll, action) (yes) {
     yes = 0
-    u := find_by("users", "token", token)
+    u := store_find(c, "users", "token", token)
     if u == "" { return }
     rv, _ := json_get(u, ".role")
     role := unq(rv)
     if role == "admin" { yes = 1  return }
-    perm := find_by_two("permissions", "role", role, "collection", coll)
+    perm := store_find2(c, "permissions", "role", role, "collection", coll)
     if perm == "" { return }
     av, _ := json_get(perm, ".actions")
     if contains("," + unq(av) + ",", "," + action + ",") { yes = 1 }
@@ -225,25 +188,23 @@ func allowed(token, coll, action) (yes) {
 
 // ---- init ----
 
-func cms_init() {
-    ensure_meta()
-    if find_by("roles", "name", "admin") == "" {
-        store_insert("roles", fs_roles(), []string{"name"}, []string{"admin"})
+func cms_init(c) {
+    ensure_meta(c)
+    if store_find(c, "roles", "name", "admin") == "" {
+        store_insert(c, "roles", fs_roles(), []string{"name"}, []string{"admin"})
     }
     token := ""
-    existing := find_by("users", "username", "admin")
+    existing := store_find(c, "users", "username", "admin")
     if existing == "" {
         token = to_hex(rand_bytes(16))
-        store_insert("users", fs_users(), []string{"username", "role", "token"}, []string{"admin", "admin", token})
+        store_insert(c, "users", fs_users(), []string{"username", "role", "token"}, []string{"admin", "admin", token})
     } else {
         tv, _ := json_get(existing, ".token")  token = unq(tv)
     }
     out_ok("{\"initialized\":true,\"store\":\"" + store_kind() + "\",\"admin_token\":\"" + token + "\"}")
 }
 
-// ---- daemon (REST API over the abstraction; store access serialized by a lock) ----
-
-var srv_lock = make(chan int)
+// ---- daemon (REST API; each request gets its OWN pooled connection -> parallel) ----
 
 func bearer(req) (tok) {
     tok = ""
@@ -251,37 +212,37 @@ func bearer(req) (tok) {
     if has_prefix(a, "Bearer ") { tok = substr(a, 7, len(a)) }
 }
 
-func api_do(req) (res) {
+func api_do(c, req) (res) {
     coll := substr(req.path, 5, len(req.path))
     qi := index(coll, "?")
     if qi >= 0 { coll = substr(coll, 0, qi) }
-    s := schema_get(coll)
+    s := schema_get(c, coll)
     if s == "" { res = not_found()  return }
     ev, _ := json_get(s, ".exposed")
     if parse_int(unq(ev)) == 0 { res = not_found()  return }
     tok := bearer(req)
     if req.method == "POST" {
-        if allowed(tok, coll, "create") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
+        if allowed(c, tok, coll, "create") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
         fv, _ := json_get(s, ".fields")
         kvs := []string{}
         for _, part := range split(req.body, "&") { kvs = append(kvs, part) }
         keys, vals, em := parse_kvs(unq(fv), kvs)
         if em != "" { res = bad_request("{\"error\":\"" + jesc(em) + "\"}")  return }
-        id := store_insert(coll, unq(fv), keys, vals)
+        id := store_insert(c, coll, unq(fv), keys, vals)
         res = ok_json("{\"_id\":\"" + id + "\"}")
         return
     }
-    if allowed(tok, coll, "read") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
-    res = ok_json(store_all(coll))
+    if allowed(c, tok, coll, "read") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
+    res = ok_json(store_all(c, coll))
 }
 
 func api_handler(req) (res) {
     if req.path == "/_health" { res = ok_json("{\"ok\":true,\"status\":\"running\",\"store\":\"" + store_kind() + "\"}")  return }
     if req.path == "/_shutdown" { exit(0) }
     if has_prefix(req.path, "/api/") {
-        lk := <-srv_lock                 // serialize store access (uniform across backends)
-        res = api_do(req)
-        srv_lock <- 1
+        c := store_acquire()
+        res = api_do(c, req)
+        store_release(c)
         return
     }
     res = not_found()
@@ -290,11 +251,12 @@ func api_handler(req) (res) {
 func cmd_serve(args) {
     port := 7700
     if len(args) >= 1 { port = parse_int(args[0]) }
-    em := store_open()
+    em := store_pool_init(8)
     if em != "" { out_err(100, "integration", em) }
-    ensure_meta()
-    srv_lock <- 1
-    eprint("{\"event\":\"serving\",\"port\":" + str(port) + ",\"store\":\"" + store_kind() + "\"}")
+    bc := store_acquire()
+    ensure_meta(bc)
+    store_release(bc)
+    eprint("{\"event\":\"serving\",\"port\":" + str(port) + ",\"store\":\"" + store_kind() + "\",\"pool\":8}")
     serve(port, func(req) { return api_handler(req) })
 }
 
@@ -356,41 +318,41 @@ func main() {
     if cmd == "version" { out_ok("{\"version\":\"1.0\",\"store\":\"" + store_kind() + "\"}") }
     if cmd == "serve" { cmd_serve(rest)  return }
 
-    em := store_open()
+    c, em := store_connect()
     if em != "" { out_err(100, "integration", em) }
-    ensure_meta()
+    ensure_meta(c)
 
-    if cmd == "init" { cms_init() }
+    if cmd == "init" { cms_init(c) }
     if cmd == "schema" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: schema <define|list|get|expose|unexpose>") }
         sr := sub_args(rest, 1)
-        if rest[0] == "define" { schema_define(sr) }
-        if rest[0] == "list" { schema_list() }
-        if rest[0] == "get" { schema_get_cmd(sr) }
-        if rest[0] == "expose" { schema_expose(sr, 1) }
-        if rest[0] == "unexpose" { schema_expose(sr, 0) }
+        if rest[0] == "define" { schema_define(c, sr) }
+        if rest[0] == "list" { schema_list(c) }
+        if rest[0] == "get" { schema_get_cmd(c, sr) }
+        if rest[0] == "expose" { schema_expose(c, sr, 1) }
+        if rest[0] == "unexpose" { schema_expose(c, sr, 0) }
         out_err(80, "bad_args", "unknown schema subcommand: " + rest[0])
     }
     if cmd == "data" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: data <create|list|get|delete>") }
         sr := sub_args(rest, 1)
-        if rest[0] == "create" { data_create(sr) }
-        if rest[0] == "list" { data_list(sr) }
-        if rest[0] == "get" { data_get(sr) }
-        if rest[0] == "delete" { data_delete(sr) }
+        if rest[0] == "create" { data_create(c, sr) }
+        if rest[0] == "list" { data_list(c, sr) }
+        if rest[0] == "get" { data_get(c, sr) }
+        if rest[0] == "delete" { data_delete(c, sr) }
         out_err(80, "bad_args", "unknown data subcommand: " + rest[0])
     }
     if cmd == "role" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: role <add|list>") }
-        if rest[0] == "add" { role_add(sub_args(rest, 1)) }
-        if rest[0] == "list" { role_list() }
+        if rest[0] == "add" { role_add(c, sub_args(rest, 1)) }
+        if rest[0] == "list" { role_list(c) }
         out_err(80, "bad_args", "unknown role subcommand")
     }
-    if cmd == "grant" { grant(rest) }
+    if cmd == "grant" { grant(c, rest) }
     if cmd == "user" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: user <add|list>") }
-        if rest[0] == "add" { user_add(sub_args(rest, 1)) }
-        if rest[0] == "list" { user_list() }
+        if rest[0] == "add" { user_add(c, sub_args(rest, 1)) }
+        if rest[0] == "list" { user_list(c) }
         out_err(80, "bad_args", "unknown user subcommand")
     }
     if cmd == "daemon" { cmd_daemon(rest) }
