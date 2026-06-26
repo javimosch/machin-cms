@@ -1,9 +1,21 @@
-# machin-cms — an agent-first headless CMS, in one MFL binary
+# machin-cms — an agent-first, database-agnostic headless CMS, in one MFL binary
 
 A lightweight, CLI-based, **agent-first** alternative to Strapi: define collection
 schemas, CRUD data, manage RBAC (users / roles / permissions), and expose chosen
-collections through a REST API **daemon** — all from one static native binary, backed
-by MongoDB, in pure [MFL](https://github.com/javimosch/machin). No Node, no cgo, no ORM.
+collections through a REST API **daemon** — all from one static native binary, in pure
+[MFL](https://github.com/javimosch/machin). No Node, no cgo, no ORM.
+
+**Database-agnostic** — the same CLI and API run over **SQLite, MySQL/MariaDB, or
+MongoDB**, selected with one env var (`MACHCMS_STORE`). A collection is a *table*
+(sqlite/mysql, columns from the schema) or a *collection* (mongo); every document gets a
+uniform string `_id`. The data layer is [`src/store.src`](src/store.src) over machin's
+pure-MFL drivers.
+
+```bash
+MACHCMS_STORE=sqlite ./machcms data list articles    # a file
+MACHCMS_STORE=mysql  ./machcms data list articles    # MariaDB/MySQL
+MACHCMS_STORE=mongo  ./machcms data list articles    # MongoDB — identical output
+```
 
 ## Agent-first contract
 
@@ -24,8 +36,8 @@ machcms data create articles title=Hi views=3 || echo "exit $?: handle by code"
 ## Quick start
 
 ```bash
-docker run -d -p 27017:27017 mongo:7          # a MongoDB to back it
-./build.sh                                    # -> ./machcms  (needs machin v0.69.0+)
+./build.sh                                    # -> ./machcms  (needs machin v0.72.0+ + zig-free; just a C compiler)
+# default store is sqlite (a file) — no server needed; or set MACHCMS_STORE=mysql|mongo
 
 machcms init                                  # provision users/roles/permissions + an admin token
 machcms schema define articles title:string views:int published:bool
@@ -46,8 +58,18 @@ machcms daemon status 7700
 machcms daemon stop 7700
 ```
 
-Config via env: `MACHCMS_DB` (default `machcms`), `MACHCMS_MONGO_HOST` / `_PORT` /
-`_USER` / `_PASS` (SCRAM auth when user is set).
+### Storage backends
+
+Pick with `MACHCMS_STORE` (`sqlite` default · `mysql` · `mongo`). Config via env:
+
+| Backend | `MACHCMS_DB` | host / port / user / pass |
+|---|---|---|
+| `sqlite` | the database **file** (default `machcms.db`) | — |
+| `mysql` | database name | `MACHCMS_HOST` · `MACHCMS_PORT` (3306) · `MACHCMS_USER` · `MACHCMS_PASS` |
+| `mongo` | database name | `MACHCMS_HOST` · `MACHCMS_PORT` (27017) · `MACHCMS_USER` · `MACHCMS_PASS` (SCRAM) |
+
+The identical `init → schema → data → rbac → expose → daemon → API` flow is verified on
+all three.
 
 ## Commands
 
@@ -79,26 +101,31 @@ read/create on an exposed collection.
 
 ## How it works
 
-State lives entirely in MongoDB — schemas in a `_schemas` collection, RBAC in
+State lives in the chosen store — schemas in a `_schemas` collection/table, RBAC in
 `users`/`roles`/`permissions`, content in your defined collections. The CLI and the
-daemon share the same store. `daemon start` spawns `machcms serve <port>` detached
-(via the `system` builtin); `stop` hits an internal `/_shutdown`; `status` probes
-`/_health` — no PID files or signals.
+daemon share the same store. [`src/store.src`](src/store.src) is the abstraction: it
+maps each operation to the active backend (a parameterized `INSERT` for sqlite, an
+escaped statement for mysql, a BSON document for mongo) and every backend returns JSON
+rows, so the rest of the CMS is backend-blind. `daemon start` spawns `machcms serve
+<port>` detached (via the `system` builtin); `stop` hits an internal `/_shutdown`;
+`status` probes `/_health` — no PID files or signals.
 
-Built on machin's [`framework/mongo.src` + `bson.src`](https://github.com/javimosch/machin/blob/main/framework)
-(the OP_MSG + BSON driver — SCRAM auth, doubles, pagination) and
-[`machweb.src`](https://github.com/javimosch/machin/blob/main/framework/machweb.src).
+Built on machin's pure-MFL drivers —
+[`framework/mysql.src`](https://github.com/javimosch/machin/blob/main/framework/mysql.src),
+[`mongo.src` + `bson.src`](https://github.com/javimosch/machin/blob/main/framework), the
+SQLite builtins, and [`machweb.src`](https://github.com/javimosch/machin/blob/main/framework/machweb.src).
 
 ## v1 scope
 
 A working foundation, honest about its edges:
-- The daemon is **concurrency-safe**: it serves each request on a connection from a
-  Mongo **pool** (8 connections), so parallel API requests never interleave — verified
-  at 50 concurrent read+create requests.
-- `data get`/`delete` address a document by its `_id` (the driver builds an ObjectId
-  from the hex), but `list`/permission lookups still scan the collection (no
-  server-side filter yet) — great for config-scale data, not for millions of rows.
-- Users carry a bearer token, not a password hash.
+- The daemon is **concurrency-safe across all backends**: store access is guarded by a
+  serializing lock, so parallel API requests never corrupt a shared connection. (Per-
+  backend connection pools — Postgres/Redis/Mongo have them — would add parallelism;
+  the lock buys uniform correctness across sqlite/mysql/mongo first.)
+- `list`/`find`/permission lookups scan the collection (no server-side filter yet) —
+  great for config-scale data, not for millions of rows.
+- MySQL uses `mysql_native_password` (text protocol); users carry a bearer token, not a
+  password hash.
 
 Built with [machin](https://github.com/javimosch/machin) · part of
 [awesome-machin](https://github.com/javimosch/awesome-machin).

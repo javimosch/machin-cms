@@ -1,17 +1,15 @@
-// machin-cms — an agent-first, Mongo-backed headless CMS in pure MFL. Define
-// collection schemas, CRUD data, manage RBAC (users/roles/permissions), and expose
-// chosen collections through a REST API daemon — all from one CLI.
+// machin-cms — an agent-first, DATABASE-AGNOSTIC headless CMS in pure MFL. Define
+// collection schemas, CRUD data, manage RBAC, and expose collections through a REST
+// API daemon — over SQLite, MySQL, or MongoDB (pick with MACHCMS_STORE; the data layer
+// is framework/store.src). A CLI-based, agent-first Strapi-lite.
 //
-// Agent-first contract (see AGENTS_FRIENDLY_TOOLS.md):
-//   • stdout = the answer, as JSON: {"ok":true,"version":"1.0","data":...}
-//   • stderr = errors/logs, as JSON: {"ok":false,"error":{code,type,message}}
-//   • semantic exit codes: 0 ok · 80-89 input · 90-99 resource · 100-109 integration
-//   • non-interactive, deterministic, composable subcommands, `help-json` introspection
-//
-// State lives in MongoDB (db from MACHCMS_DB, default "machcms"); connection from
-// MACHCMS_MONGO_{HOST,PORT,USER,PASS}. Composes framework/mongo.src + bson.src + machweb.src.
+// Agent-first contract (AGENTS_FRIENDLY_TOOLS.md): stdout = JSON data
+// {"ok":true,"version":"1.0","data":...}; stderr = JSON errors
+// {"ok":false,"error":{code,type,message}}; semantic exit codes (0 · 80-89 input ·
+// 90-99 resource · 100-109 integration · 110-119 internal); non-interactive;
+// `help-json` introspection.
 
-// ---- output / exit (agent-first) ----
+// ---- output / exit ----
 
 func jesc(s) (r) {
     r = replace(s, "\\", "\\\\")
@@ -19,17 +17,14 @@ func jesc(s) (r) {
     r = replace(r, "\n", "\\n")
 }
 func eprint(s) { n := write(2, s + "\n") }
-
 func out_ok(dataJson) {
     println("{\"ok\":true,\"version\":\"1.0\",\"data\":" + dataJson + "}")
     exit(0)
 }
-// out_err writes a structured error to stderr and exits with the semantic code.
 func out_err(code, typ, msg) {
     eprint("{\"ok\":false,\"error\":{\"code\":" + str(code) + ",\"type\":\"" + typ + "\",\"message\":\"" + jesc(msg) + "\"}}")
     exit(code)
 }
-
 func unq(s) (r) {
     r = s
     if len(s) >= 2 {
@@ -37,54 +32,59 @@ func unq(s) (r) {
     }
 }
 
-// ---- mongo connection ----
+// ---- meta-collection schemas + ensure ----
 
-func cfg_db() (d) { d = env("MACHCMS_DB")  if d == "" { d = "machcms" } }
+func fs_schemas() (s) { s = "name:string,fields:string,exposed:int,actions:string" }
+func fs_users() (s) { s = "username:string,role:string,token:string" }
+func fs_roles() (s) { s = "name:string" }
+func fs_perms() (s) { s = "role:string,collection:string,actions:string" }
 
-func cfg_host() (h) { h = env("MACHCMS_MONGO_HOST")  if h == "" { h = "127.0.0.1" } }
-func cfg_port() (p) { p = 27017  pe := env("MACHCMS_MONGO_PORT")  if pe != "" { p = parse_int(pe) } }
-func cfg_user() (u) { u = env("MACHCMS_MONGO_USER") }
-func cfg_pass() (p) { p = env("MACHCMS_MONGO_PASS") }
-
-func db_connect() {
-    mongo_connect(cfg_host(), cfg_port())
-    if cfg_user() != "" {
-        if mongo_auth("admin", cfg_user(), cfg_pass()) == 0 {
-            out_err(100, "auth_failed", "MongoDB authentication failed for user " + cfg_user())
-        }
-    }
+func ensure_meta() {
+    store_create("_schemas", fs_schemas())
+    store_create("users", fs_users())
+    store_create("roles", fs_roles())
+    store_create("permissions", fs_perms())
 }
 
-// ---- generic doc helpers (find-by-field scans a small collection) ----
+// ---- generic lookups (scan store_all; uniform across backends) ----
 
-// docs_find returns all docs of a collection (JSON array string).
-func docs_find(coll) (j) { j = mongo_find_all(cfg_db(), coll) }
-
-// doc_count counts docs in coll.
-func doc_count(coll) (n) { n = mongo_count(cfg_db(), coll) }
-
-// find_by returns the first doc whose field == val (as a JSON object), or "".
 func find_by(coll, field, val) (doc) {
     doc = ""
-    arr := mongo_find_all(cfg_db(), coll)
+    arr := store_all(coll)
     i := 0
     more := 1
     while more == 1 {
         d, e := json_get(arr, "[" + str(i) + "]")
-        if e != "" {
-            more = 0
-        } else {
+        if e != "" { more = 0 } else {
             fv, _ := json_get(d, "." + field)
             if unq(fv) == val { doc = d  more = 0 } else { i = i + 1 }
         }
     }
 }
+func find_by_two(coll, f1, v1, f2, v2) (doc) {
+    doc = ""
+    arr := store_all(coll)
+    i := 0
+    more := 1
+    while more == 1 {
+        d, e := json_get(arr, "[" + str(i) + "]")
+        if e != "" { more = 0 } else {
+            a, _ := json_get(d, "." + f1)
+            b, _ := json_get(d, "." + f2)
+            if unq(a) == v1 { if unq(b) == v2 { doc = d  more = 0 } }
+            if doc == "" { i = i + 1 }
+        }
+    }
+}
 
 // ---- schema ----
-//
-// A schema doc in _schemas: {name, fields:"k:type,...", exposed:int, actions:"read,..."}.
 
 func schema_get(coll) (doc) { doc = find_by("_schemas", "name", coll) }
+
+func put_schema(name, fields, exposed, actions) {
+    store_delete_field("_schemas", "name", name)
+    store_insert("_schemas", fs_schemas(), []string{"name", "fields", "exposed", "actions"}, []string{name, fields, str(exposed), actions})
+}
 
 func schema_define(args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: schema define <collection> [field:type ...]") }
@@ -96,27 +96,19 @@ func schema_define(args) {
         fields = fields + args[i]
         i = i + 1
     }
-    // upsert: drop any existing schema doc for this collection, then insert
-    existing := schema_get(name)
     exposed := 0
     actions := ""
+    existing := schema_get(name)
     if existing != "" {
-        // keep exposure settings on redefine
-        ev, _ := json_get(existing, ".exposed")  exposed = parse_int(ev)
+        ev, _ := json_get(existing, ".exposed")  exposed = parse_int(unq(ev))
         av, _ := json_get(existing, ".actions")  actions = unq(av)
-        del_by("_schemas", "name", name)
     }
-    d := bson_str(bson_new(), "name", name)
-    d = bson_str(d, "fields", fields)
-    d = bson_i32(d, "exposed", exposed)
-    d = bson_str(d, "actions", actions)
-    mongo_insert_one(cfg_db(), "_schemas", bson_finish(d))
-    out_ok("{\"collection\":\"" + name + "\",\"fields\":\"" + fields + "\"}")
+    store_create(name, fields)                 // create the backing table (sql) / no-op (mongo)
+    put_schema(name, fields, exposed, actions)
+    out_ok("{\"collection\":\"" + name + "\",\"fields\":\"" + fields + "\",\"store\":\"" + store_kind() + "\"}")
 }
 
-func schema_list() {
-    out_ok(mongo_find_all(cfg_db(), "_schemas"))
-}
+func schema_list() { out_ok(store_all("_schemas")) }
 
 func schema_get_cmd(args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: schema get <collection>") }
@@ -135,52 +127,28 @@ func schema_expose(args, on) {
         if len(args) < 2 { actions = "read" } else { actions = args[1] }
     }
     fv, _ := json_get(s, ".fields")
-    del_by("_schemas", "name", name)
-    d := bson_str(bson_new(), "name", name)
-    d = bson_str(d, "fields", unq(fv))
-    d = bson_i32(d, "exposed", on)
-    d = bson_str(d, "actions", actions)
-    mongo_insert_one(cfg_db(), "_schemas", bson_finish(d))
+    put_schema(name, unq(fv), on, actions)
     out_ok("{\"collection\":\"" + name + "\",\"exposed\":" + str(on) + ",\"actions\":\"" + actions + "\"}")
 }
 
-// ---- data (validated against the schema) ----
+// ---- data ----
 
-// build a BSON doc from k=v args, coercing each value by its declared field type.
-func build_doc(fieldspec, kvs) (doc, errmsg) {
+// parse_kvs validates k=v args against fieldspec -> parallel keys/vals (+ errmsg).
+func parse_kvs(fieldspec, kvs) (keys, vals, errmsg) {
+    keys = []string{}
+    vals = []string{}
     errmsg = ""
-    d := bson_new()
     i := 0
     while i < len(kvs) {
         kv := kvs[i]
         eq := index(kv, "=")
-        if eq < 0 {
-            errmsg = "bad field assignment (want k=v): " + kv
-            return
-        }
-        key := substr(kv, 0, eq)
-        val := substr(kv, eq + 1, len(kv))
-        typ := field_type(fieldspec, key)
-        if typ == "" {
-            errmsg = "field not in schema: " + key
-            return
-        }
-        if typ == "int" { d = bson_i64(d, key, parse_int(val)) }
-        if typ == "float" { d = bson_double(d, key, parse_float(val)) }
-        if typ == "bool" { bv := 0  if val == "true" { bv = 1 }  d = bson_bool(d, key, bv) }
-        if typ == "string" { d = bson_str(d, key, val) }
+        if eq < 0 { errmsg = "bad field assignment (want k=v): " + kv  return }
+        k := substr(kv, 0, eq)
+        v := substr(kv, eq + 1, len(kv))
+        if store_field_type(fieldspec, k) == "" { errmsg = "field not in schema: " + k  return }
+        keys = append(keys, k)
+        vals = append(vals, v)
         i = i + 1
-    }
-    doc = bson_finish(d)
-}
-
-func field_type(fieldspec, key) (t) {
-    t = ""
-    for _, part := range split(fieldspec, ",") {
-        ci := index(part, ":")
-        if ci > 0 {
-            if substr(part, 0, ci) == key { t = substr(part, ci + 1, len(part)) }
-        }
     }
 }
 
@@ -193,163 +161,89 @@ func data_create(args) {
     kvs := []string{}
     i := 1
     while i < len(args) { kvs = append(kvs, args[i])  i = i + 1 }
-    doc, em := build_doc(unq(fv), kvs)
+    keys, vals, em := parse_kvs(unq(fv), kvs)
     if em != "" { out_err(81, "validation", em) }
-    if mongo_insert_one(cfg_db(), coll, doc) == 0 { out_err(110, "internal", "insert failed") }
-    out_ok("{\"collection\":\"" + coll + "\",\"created\":1}")
+    id := store_insert(coll, unq(fv), keys, vals)
+    out_ok("{\"collection\":\"" + coll + "\",\"_id\":\"" + id + "\"}")
 }
 
 func data_list(args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: data list <collection>") }
-    out_ok(mongo_find_all(cfg_db(), args[0]))
+    out_ok(store_all(args[0]))
 }
-
 func data_get(args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: data get <collection> <id>") }
-    d := mongo_find_by_id(cfg_db(), args[0], args[1])
+    d := store_get(args[0], args[1])
     if d == "" { out_err(90, "not_found", "no document " + args[1] + " in " + args[0]) }
     out_ok(d)
 }
-
 func data_delete(args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: data delete <collection> <id>") }
-    n := mongo_delete_by_id(cfg_db(), args[0], args[1])
+    n := store_delete(args[0], args[1])
     if n == 0 { out_err(90, "not_found", "no document " + args[1] + " in " + args[0]) }
     out_ok("{\"deleted\":" + str(n) + "}")
-}
-
-// ---- delete helpers (Mongo delete command) ----
-
-func del_by(coll, field, val) (n) {
-    // delete command: {delete: coll, deletes:[{q:{field:val}, limit:0}], $db}
-    q := bson_finish(bson_str(bson_new(), field, val))
-    one := bson_finish(bson_i32(bson_subdoc(bson_new(), "q", q), "limit", 0))
-    arr := bson_finish(bson_subdoc(bson_new(), "0", one))
-    c := bson_str(bson_new(), "delete", coll)
-    c = bson_subarr(c, "deletes", arr)
-    c = bson_str(c, "$db", cfg_db())
-    reply := mongo_cmd_bson(bson_finish(c))
-    nv, _ := json_get(reply, ".n")
-    n = parse_int(nv)
 }
 
 // ---- RBAC ----
 
 func role_add(args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: role add <name>") }
-    name := args[0]
-    if find_by("roles", "name", name) != "" { out_err(91, "exists", "role already exists: " + name) }
-    mongo_insert_one(cfg_db(), "roles", bson_finish(bson_str(bson_new(), "name", name)))
-    out_ok("{\"role\":\"" + name + "\"}")
+    if find_by("roles", "name", args[0]) != "" { out_err(91, "exists", "role already exists: " + args[0]) }
+    store_insert("roles", fs_roles(), []string{"name"}, []string{args[0]})
+    out_ok("{\"role\":\"" + args[0] + "\"}")
 }
-
-func role_list() { out_ok(mongo_find_all(cfg_db(), "roles")) }
+func role_list() { out_ok(store_all("roles")) }
 
 func grant(args) {
     if len(args) < 3 { out_err(80, "bad_args", "usage: grant <role> <collection> <actions>") }
-    role := args[0]
-    coll := args[1]
-    actions := args[2]
-    del_by_two("permissions", "role", role, "collection", coll)
-    d := bson_str(bson_new(), "role", role)
-    d = bson_str(d, "collection", coll)
-    d = bson_str(d, "actions", actions)
-    mongo_insert_one(cfg_db(), "permissions", bson_finish(d))
-    out_ok("{\"role\":\"" + role + "\",\"collection\":\"" + coll + "\",\"actions\":\"" + actions + "\"}")
-}
-
-func del_by_two(coll, f1, v1, f2, v2) {
-    q := bson_str(bson_str(bson_new(), f1, v1), f2, v2)
-    one := bson_finish(bson_i32(bson_subdoc(bson_new(), "q", bson_finish(q)), "limit", 0))
-    arr := bson_finish(bson_subdoc(bson_new(), "0", one))
-    c := bson_subarr(bson_str(bson_new(), "delete", coll), "deletes", arr)
-    c = bson_str(c, "$db", cfg_db())
-    r := mongo_cmd_bson(bson_finish(c))
+    store_delete_field2("permissions", "role", args[0], "collection", args[1])
+    store_insert("permissions", fs_perms(), []string{"role", "collection", "actions"}, []string{args[0], args[1], args[2]})
+    out_ok("{\"role\":\"" + args[0] + "\",\"collection\":\"" + args[1] + "\",\"actions\":\"" + args[2] + "\"}")
 }
 
 func user_add(args) {
     if len(args) < 2 { out_err(80, "bad_args", "usage: user add <username> <role>") }
-    name := args[0]
-    role := args[1]
-    if find_by("users", "username", name) != "" { out_err(91, "exists", "user already exists: " + name) }
+    if find_by("users", "username", args[0]) != "" { out_err(91, "exists", "user already exists: " + args[0]) }
     token := to_hex(rand_bytes(16))
-    d := bson_str(bson_new(), "username", name)
-    d = bson_str(d, "role", role)
-    d = bson_str(d, "token", token)
-    mongo_insert_one(cfg_db(), "users", bson_finish(d))
-    out_ok("{\"username\":\"" + name + "\",\"role\":\"" + role + "\",\"token\":\"" + token + "\"}")
+    store_insert("users", fs_users(), []string{"username", "role", "token"}, []string{args[0], args[1], token})
+    out_ok("{\"username\":\"" + args[0] + "\",\"role\":\"" + args[1] + "\",\"token\":\"" + token + "\"}")
 }
+func user_list() { out_ok(store_all("users")) }
 
-func user_list() { out_ok(mongo_find_all(cfg_db(), "users")) }
-
-// ---- permission check (used by the daemon) ----
-
-// allowed reports whether the bearer token may perform action on coll.
 func allowed(token, coll, action) (yes) {
     yes = 0
     u := find_by("users", "token", token)
     if u == "" { return }
     rv, _ := json_get(u, ".role")
     role := unq(rv)
-    if role == "admin" { yes = 1  return }              // admin: all actions
+    if role == "admin" { yes = 1  return }
     perm := find_by_two("permissions", "role", role, "collection", coll)
     if perm == "" { return }
     av, _ := json_get(perm, ".actions")
     if contains("," + unq(av) + ",", "," + action + ",") { yes = 1 }
 }
 
-func find_by_two(coll, f1, v1, f2, v2) (doc) {
-    doc = ""
-    arr := mongo_find_all(cfg_db(), coll)
-    i := 0
-    more := 1
-    while more == 1 {
-        d, e := json_get(arr, "[" + str(i) + "]")
-        if e != "" { more = 0 } else {
-            a, _ := json_get(d, "." + f1)
-            b, _ := json_get(d, "." + f2)
-            if unq(a) == v1 { if unq(b) == v2 { doc = d  more = 0 } }
-            if doc == "" { i = i + 1 }
-        }
-    }
-}
-
-// ---- init: provision the core RBAC collections + an admin user ----
+// ---- init ----
 
 func cms_init() {
-    schema_define_silent("users", "username:string,role:string,token:string")
-    schema_define_silent("roles", "name:string")
-    schema_define_silent("permissions", "role:string,collection:string,actions:string")
-    // seed admin
+    ensure_meta()
     if find_by("roles", "name", "admin") == "" {
-        mongo_insert_one(cfg_db(), "roles", bson_finish(bson_str(bson_new(), "name", "admin")))
+        store_insert("roles", fs_roles(), []string{"name"}, []string{"admin"})
     }
     token := ""
     existing := find_by("users", "username", "admin")
     if existing == "" {
         token = to_hex(rand_bytes(16))
-        d := bson_str(bson_new(), "username", "admin")
-        d = bson_str(d, "role", "admin")
-        d = bson_str(d, "token", token)
-        mongo_insert_one(cfg_db(), "users", bson_finish(d))
+        store_insert("users", fs_users(), []string{"username", "role", "token"}, []string{"admin", "admin", token})
     } else {
         tv, _ := json_get(existing, ".token")  token = unq(tv)
     }
-    out_ok("{\"initialized\":true,\"admin_token\":\"" + token + "\"}")
+    out_ok("{\"initialized\":true,\"store\":\"" + store_kind() + "\",\"admin_token\":\"" + token + "\"}")
 }
 
-func schema_define_silent(name, fields) {
-    if schema_get(name) != "" { return }
-    d := bson_str(bson_new(), "name", name)
-    d = bson_str(d, "fields", fields)
-    d = bson_i32(d, "exposed", 0)
-    d = bson_str(d, "actions", "")
-    mongo_insert_one(cfg_db(), "_schemas", bson_finish(d))
-}
+// ---- daemon (REST API over the abstraction; store access serialized by a lock) ----
 
-// ---- daemon ----
-
-var srv_db = "machcms"
+var srv_lock = make(chan int)
 
 func bearer(req) (tok) {
     tok = ""
@@ -357,82 +251,37 @@ func bearer(req) (tok) {
     if has_prefix(a, "Bearer ") { tok = substr(a, 7, len(a)) }
 }
 
-// ---- pooled lookups: the daemon serves each request on its OWN acquired connection
-// (machweb runs each request in its own goroutine), so these take the connection. ----
-
-func find_by_c(c, coll, field, val) (doc) {
-    doc = ""
-    arr := mfindall(c, cfg_db(), coll)
-    i := 0
-    more := 1
-    while more == 1 {
-        d, e := json_get(arr, "[" + str(i) + "]")
-        if e != "" { more = 0 } else {
-            fv, _ := json_get(d, "." + field)
-            if unq(fv) == val { doc = d  more = 0 } else { i = i + 1 }
-        }
+func api_do(req) (res) {
+    coll := substr(req.path, 5, len(req.path))
+    qi := index(coll, "?")
+    if qi >= 0 { coll = substr(coll, 0, qi) }
+    s := schema_get(coll)
+    if s == "" { res = not_found()  return }
+    ev, _ := json_get(s, ".exposed")
+    if parse_int(unq(ev)) == 0 { res = not_found()  return }
+    tok := bearer(req)
+    if req.method == "POST" {
+        if allowed(tok, coll, "create") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
+        fv, _ := json_get(s, ".fields")
+        kvs := []string{}
+        for _, part := range split(req.body, "&") { kvs = append(kvs, part) }
+        keys, vals, em := parse_kvs(unq(fv), kvs)
+        if em != "" { res = bad_request("{\"error\":\"" + jesc(em) + "\"}")  return }
+        id := store_insert(coll, unq(fv), keys, vals)
+        res = ok_json("{\"_id\":\"" + id + "\"}")
+        return
     }
-}
-func find_by_two_c(c, coll, f1, v1, f2, v2) (doc) {
-    doc = ""
-    arr := mfindall(c, cfg_db(), coll)
-    i := 0
-    more := 1
-    while more == 1 {
-        d, e := json_get(arr, "[" + str(i) + "]")
-        if e != "" { more = 0 } else {
-            a, _ := json_get(d, "." + f1)
-            b, _ := json_get(d, "." + f2)
-            if unq(a) == v1 { if unq(b) == v2 { doc = d  more = 0 } }
-            if doc == "" { i = i + 1 }
-        }
-    }
-}
-func schema_get_c(c, coll) (doc) { doc = find_by_c(c, "_schemas", "name", coll) }
-func allowed_c(c, token, coll, action) (yes) {
-    yes = 0
-    u := find_by_c(c, "users", "token", token)
-    if u == "" { return }
-    rv, _ := json_get(u, ".role")
-    role := unq(rv)
-    if role == "admin" { yes = 1  return }
-    perm := find_by_two_c(c, "permissions", "role", role, "collection", coll)
-    if perm == "" { return }
-    av, _ := json_get(perm, ".actions")
-    if contains("," + unq(av) + ",", "," + action + ",") { yes = 1 }
+    if allowed(tok, coll, "read") == 0 { res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
+    res = ok_json(store_all(coll))
 }
 
-// the REST API: /api/<collection> (GET list, POST create) for EXPOSED collections,
-// gated by the bearer token's role permissions. Each request uses a pooled connection.
 func api_handler(req) (res) {
-    if req.path == "/_health" { res = ok_json("{\"ok\":true,\"status\":\"running\"}")  return }
-    if req.path == "/_shutdown" { exit(0) }              // the daemon stops here (no reply)
+    if req.path == "/_health" { res = ok_json("{\"ok\":true,\"status\":\"running\",\"store\":\"" + store_kind() + "\"}")  return }
+    if req.path == "/_shutdown" { exit(0) }
     if has_prefix(req.path, "/api/") {
-        coll := substr(req.path, 5, len(req.path))
-        qi := index(coll, "?")
-        if qi >= 0 { coll = substr(coll, 0, qi) }
-        c := mongo_acquire()
-        s := schema_get_c(c, coll)
-        if s == "" { mongo_release(c)  res = not_found()  return }
-        ev, _ := json_get(s, ".exposed")
-        if parse_int(ev) == 0 { mongo_release(c)  res = not_found()  return }
-        tok := bearer(req)
-        if req.method == "POST" {
-            if allowed_c(c, tok, coll, "create") == 0 { mongo_release(c)  res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
-            fv, _ := json_get(s, ".fields")
-            kvs := []string{}
-            for _, part := range split(req.body, "&") { kvs = append(kvs, part) }
-            doc, em := build_doc(unq(fv), kvs)
-            if em != "" { mongo_release(c)  res = bad_request("{\"error\":\"" + jesc(em) + "\"}")  return }
-            mins(c, cfg_db(), coll, doc)
-            mongo_release(c)
-            res = ok_json("{\"created\":1}")
-            return
-        }
-        if allowed_c(c, tok, coll, "read") == 0 { mongo_release(c)  res = response("403 Forbidden", "application/json", "{\"error\":\"forbidden\"}")  return }
-        out := mfindall(c, cfg_db(), coll)
-        mongo_release(c)
-        res = ok_json(out)
+        lk := <-srv_lock                 // serialize store access (uniform across backends)
+        res = api_do(req)
+        srv_lock <- 1
         return
     }
     res = not_found()
@@ -441,10 +290,15 @@ func api_handler(req) (res) {
 func cmd_serve(args) {
     port := 7700
     if len(args) >= 1 { port = parse_int(args[0]) }
-    mongo_pool_init(8, cfg_host(), cfg_port(), cfg_user(), cfg_pass())   // a pool, not one connection
-    eprint("{\"event\":\"serving\",\"port\":" + str(port) + ",\"db\":\"" + cfg_db() + "\",\"pool\":8}")
+    em := store_open()
+    if em != "" { out_err(100, "integration", em) }
+    ensure_meta()
+    srv_lock <- 1
+    eprint("{\"event\":\"serving\",\"port\":" + str(port) + ",\"store\":\"" + store_kind() + "\"}")
     serve(port, func(req) { return api_handler(req) })
 }
+
+func args_self() (s) { a := args()  s = a[0] }
 
 func cmd_daemon(args) {
     if len(args) < 1 { out_err(80, "bad_args", "usage: daemon <start|stop|status> [port]") }
@@ -453,9 +307,8 @@ func cmd_daemon(args) {
     if len(args) >= 2 { port = parse_int(args[1]) }
     base := "http://127.0.0.1:" + str(port)
     if sub == "start" {
-        self := args_self()
-        rc := system(self + " serve " + str(port) + " >/tmp/machcms-" + str(port) + ".log 2>&1 &")
-        sleep(400)
+        rc := system(args_self() + " serve " + str(port) + " >/tmp/machcms-" + str(port) + ".log 2>&1 &")
+        sleep(500)
         st, _, err := http_get(base + "/_health")
         if err == "" {
             if st == 200 { out_ok("{\"daemon\":\"started\",\"port\":" + str(port) + "}") }
@@ -472,7 +325,7 @@ func cmd_daemon(args) {
     if sub == "stop" {
         st0, _, e0 := http_get(base + "/_health")
         if e0 != "" { out_err(90, "not_found", "no daemon on port " + str(port)) }
-        sx, _, _ := http_request("POST", base + "/_shutdown", []string{}, "")   // server exits (no reply)
+        sx, _, _ := http_request("POST", base + "/_shutdown", []string{}, "")
         sleep(250)
         st, _, err := http_get(base + "/_health")
         if err != "" { out_ok("{\"daemon\":\"stopped\",\"port\":" + str(port) + "}") }
@@ -481,12 +334,10 @@ func cmd_daemon(args) {
     out_err(80, "bad_args", "unknown daemon subcommand: " + sub)
 }
 
-func args_self() (s) { a := args()  s = a[0] }
-
 // ---- help / dispatch ----
 
 func help_json() {
-    out_ok("{\"name\":\"machin-cms\",\"version\":\"1.0\",\"commands\":{\"init\":\"provision core RBAC collections + admin token\",\"schema\":[\"define <coll> <field:type>...\",\"list\",\"get <coll>\",\"expose <coll> <actions>\",\"unexpose <coll>\"],\"data\":[\"create <coll> <k=v>...\",\"list <coll>\",\"get <coll> <id>\",\"delete <coll> <id>\"],\"role\":[\"add <name>\",\"list\"],\"grant\":\"<role> <coll> <actions>\",\"user\":[\"add <username> <role>\",\"list\"],\"daemon\":[\"start [port]\",\"stop [port]\",\"status [port]\"]},\"exit_codes\":{\"0\":\"ok\",\"80-89\":\"input\",\"90-99\":\"resource\",\"100-109\":\"integration\",\"110-119\":\"internal\"}}")
+    out_ok("{\"name\":\"machin-cms\",\"version\":\"1.0\",\"stores\":[\"sqlite\",\"mysql\",\"mongo\"],\"select_store\":\"MACHCMS_STORE\",\"commands\":{\"init\":\"provision RBAC + admin token\",\"schema\":[\"define <coll> <field:type>...\",\"list\",\"get <coll>\",\"expose <coll> <actions>\",\"unexpose <coll>\"],\"data\":[\"create <coll> <k=v>...\",\"list <coll>\",\"get <coll> <id>\",\"delete <coll> <id>\"],\"role\":[\"add <name>\",\"list\"],\"grant\":\"<role> <coll> <actions>\",\"user\":[\"add <username> <role>\",\"list\"],\"daemon\":[\"start [port]\",\"stop [port]\",\"status [port]\"]},\"exit_codes\":{\"0\":\"ok\",\"80-89\":\"input\",\"90-99\":\"resource\",\"100-109\":\"integration\",\"110-119\":\"internal\"}}")
 }
 
 func sub_args(a, from) (out) {
@@ -502,32 +353,32 @@ func main() {
     rest := sub_args(a, 2)
 
     if cmd == "help-json" { help_json() }
-    if cmd == "version" { out_ok("{\"version\":\"1.0\"}") }
+    if cmd == "version" { out_ok("{\"version\":\"1.0\",\"store\":\"" + store_kind() + "\"}") }
     if cmd == "serve" { cmd_serve(rest)  return }
 
-    // everything else needs Mongo
-    db_connect()
+    em := store_open()
+    if em != "" { out_err(100, "integration", em) }
+    ensure_meta()
+
     if cmd == "init" { cms_init() }
     if cmd == "schema" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: schema <define|list|get|expose|unexpose>") }
-        s := rest[0]
         sr := sub_args(rest, 1)
-        if s == "define" { schema_define(sr) }
-        if s == "list" { schema_list() }
-        if s == "get" { schema_get_cmd(sr) }
-        if s == "expose" { schema_expose(sr, 1) }
-        if s == "unexpose" { schema_expose(sr, 0) }
-        out_err(80, "bad_args", "unknown schema subcommand: " + s)
+        if rest[0] == "define" { schema_define(sr) }
+        if rest[0] == "list" { schema_list() }
+        if rest[0] == "get" { schema_get_cmd(sr) }
+        if rest[0] == "expose" { schema_expose(sr, 1) }
+        if rest[0] == "unexpose" { schema_expose(sr, 0) }
+        out_err(80, "bad_args", "unknown schema subcommand: " + rest[0])
     }
     if cmd == "data" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: data <create|list|get|delete>") }
-        s := rest[0]
         sr := sub_args(rest, 1)
-        if s == "create" { data_create(sr) }
-        if s == "list" { data_list(sr) }
-        if s == "get" { data_get(sr) }
-        if s == "delete" { data_delete(sr) }
-        out_err(80, "bad_args", "unknown data subcommand: " + s)
+        if rest[0] == "create" { data_create(sr) }
+        if rest[0] == "list" { data_list(sr) }
+        if rest[0] == "get" { data_get(sr) }
+        if rest[0] == "delete" { data_delete(sr) }
+        out_err(80, "bad_args", "unknown data subcommand: " + rest[0])
     }
     if cmd == "role" {
         if len(rest) < 1 { out_err(80, "bad_args", "usage: role <add|list>") }

@@ -1,0 +1,191 @@
+// store.src — the storage abstraction that makes machin-cms database-agnostic.
+// One uniform interface over three backends, chosen by MACHCMS_STORE:
+//   sqlite (default) · mysql · mongo
+//
+// A collection is a TABLE (sqlite/mysql, columns from the schema) or a COLLECTION
+// (mongo). Every document carries a string `_id` generated here (uniform across
+// backends — no ObjectId special-casing). All three backends already return JSON
+// rows, so store_all() is uniform and the CMS's scan-based lookups work unchanged.
+//
+// Config: MACHCMS_STORE, MACHCMS_DB (db name / sqlite file), MACHCMS_HOST,
+// MACHCMS_PORT, MACHCMS_USER, MACHCMS_PASS.
+
+var store_be = ""        // active backend
+var store_sq = 0         // sqlite handle
+
+func store_kind() (k) { k = env("MACHCMS_STORE")  if k == "" { k = "sqlite" } }
+func store_dbname() (d) { d = env("MACHCMS_DB")  if d == "" { d = "machcms" } }
+func store_host() (h) { h = env("MACHCMS_HOST")  if h == "" { h = "127.0.0.1" } }
+func store_user() (u) { u = env("MACHCMS_USER") }
+func store_pass() (p) { p = env("MACHCMS_PASS") }
+func store_port(def) (p) { p = def  pe := env("MACHCMS_PORT")  if pe != "" { p = parse_int(pe) } }
+
+// store_open connects the chosen backend. Returns "" on success or an error message.
+func store_open() (errmsg) {
+    errmsg = ""
+    store_be = store_kind()
+    if store_be == "sqlite" {
+        f := env("MACHCMS_DB")
+        if f == "" { f = "machcms.db" }
+        store_sq = sqlite_open(f)
+    }
+    if store_be == "mysql" {
+        if mysql_connect(store_host(), store_port(3306), store_user(), store_pass(), store_dbname()) == 0 {
+            errmsg = "mysql connect/auth failed"
+        }
+    }
+    if store_be == "mongo" {
+        mongo_connect(store_host(), store_port(27017))
+        if store_user() != "" {
+            if mongo_auth("admin", store_user(), store_pass()) == 0 { errmsg = "mongo auth failed" }
+        }
+    }
+}
+
+// ---- helpers ----
+
+func store_field_type(fieldspec, key) (t) {
+    t = ""
+    for _, part := range split(fieldspec, ",") {
+        ci := index(part, ":")
+        if ci > 0 {
+            if substr(part, 0, ci) == key { t = substr(part, ci + 1, len(part)) }
+        }
+    }
+}
+
+func store_coltype(t) (ct) {
+    ct = "TEXT"
+    if t == "int" { ct = "INTEGER"  if store_be == "mysql" { ct = "BIGINT" } }
+    if t == "float" { ct = "REAL"  if store_be == "mysql" { ct = "DOUBLE" } }
+    if t == "bool" { ct = "INTEGER"  if store_be == "mysql" { ct = "TINYINT" } }
+}
+
+func store_sql(q) {
+    if store_be == "sqlite" { r := sqlite_exec(store_sq, q) }
+    if store_be == "mysql" { r := mysql_exec(q) }
+}
+
+// store_create makes a collection (a table for sql backends; a no-op for mongo).
+func store_create(coll, fieldspec) {
+    if store_be == "mongo" { return }
+    cols := "_id TEXT PRIMARY KEY"
+    if store_be == "mysql" { cols = "_id VARCHAR(64) PRIMARY KEY" }
+    for _, part := range split(fieldspec, ",") {
+        ci := index(part, ":")
+        if ci > 0 {
+            name := substr(part, 0, ci)
+            cols = cols + ", " + name + " " + store_coltype(substr(part, ci + 1, len(part)))
+        }
+    }
+    store_sql("CREATE TABLE IF NOT EXISTS " + coll + " (" + cols + ")")
+}
+
+func store_drop(coll) {
+    if store_be == "mongo" { mongo_drop(store_dbname(), coll)  return }
+    store_sql("DROP TABLE IF EXISTS " + coll)
+}
+
+// store_insert inserts a document (keys/vals are parallel; types come from fieldspec)
+// with a freshly generated string _id, which it returns.
+func store_insert(coll, fieldspec, keys, vals) (id) {
+    id = to_hex(rand_bytes(12))
+    if store_be == "mongo" {
+        d := bson_str(bson_new(), "_id", id)
+        i := 0
+        while i < len(keys) {
+            t := store_field_type(fieldspec, keys[i])
+            if t == "int" { d = bson_i64(d, keys[i], parse_int(vals[i])) }
+            if t == "float" { d = bson_double(d, keys[i], parse_float(vals[i])) }
+            if t == "bool" { bv := 0  if vals[i] == "true" { bv = 1 }  d = bson_bool(d, keys[i], bv) }
+            if t == "string" { d = bson_str(d, keys[i], vals[i]) }
+            i = i + 1
+        }
+        mongo_insert_one(store_dbname(), coll, bson_finish(d))
+        return
+    }
+    if store_be == "sqlite" {
+        cols := "_id"
+        ph := "?"
+        params := []string{}
+        params = append(params, id)
+        i := 0
+        while i < len(keys) {
+            cols = cols + ", " + keys[i]
+            ph = ph + ", ?"
+            params = append(params, vals[i])
+            i = i + 1
+        }
+        r := sqlite_exec(store_sq, "INSERT INTO " + coll + " (" + cols + ") VALUES (" + ph + ")", params)
+        return
+    }
+    // mysql: build typed value list (numbers raw, strings quoted+escaped)
+    cols := "_id"
+    vlist := "'" + id + "'"
+    i := 0
+    while i < len(keys) {
+        cols = cols + ", " + keys[i]
+        t := store_field_type(fieldspec, keys[i])
+        if t == "string" { vlist = vlist + ", '" + mysql_escape(vals[i]) + "'" }
+        if t == "int" { vlist = vlist + ", " + vals[i] }
+        if t == "float" { vlist = vlist + ", " + vals[i] }
+        if t == "bool" {
+            bvs := "0"
+            if vals[i] == "true" { bvs = "1" }
+            vlist = vlist + ", " + bvs
+        }
+        i = i + 1
+    }
+    mysql_exec("INSERT INTO " + coll + " (" + cols + ") VALUES (" + vlist + ")")
+}
+
+// store_all returns every document of a collection as a JSON-array string.
+func store_all(coll) (j) {
+    j = "[]"
+    if store_be == "sqlite" { j = sqlite_query(store_sq, "SELECT * FROM " + coll) }
+    if store_be == "mysql" { j = mysql_query("SELECT * FROM " + coll) }
+    if store_be == "mongo" { j = mongo_find_all(store_dbname(), coll) }
+    if j == "" { j = "[]" }
+}
+
+func store_get(coll, id) (doc) {
+    doc = ""
+    arr := "[]"
+    if store_be == "sqlite" { arr = sqlite_query(store_sq, "SELECT * FROM " + coll + " WHERE _id = ?", []string{id}) }
+    if store_be == "mysql" { arr = mysql_query("SELECT * FROM " + coll + " WHERE _id = '" + mysql_escape(id) + "'") }
+    if store_be == "mongo" { arr = mongo_find(store_dbname(), coll, bson_finish(bson_str(bson_new(), "_id", id))) }
+    d, e := json_get(arr, "[0]")
+    if e == "" { doc = d }
+}
+
+func store_delete(coll, id) (n) {
+    n = 0
+    if store_be == "sqlite" {
+        if store_get(coll, id) != "" {
+            r := sqlite_exec(store_sq, "DELETE FROM " + coll + " WHERE _id = ?", []string{id})
+            n = 1
+        }
+    }
+    if store_be == "mysql" { n = mysql_exec("DELETE FROM " + coll + " WHERE _id = '" + mysql_escape(id) + "'") }
+    if store_be == "mongo" { n = mongo_delete(store_dbname(), coll, bson_finish(bson_str(bson_new(), "_id", id))) }
+}
+
+// store_delete_field deletes documents where field == val (for upserts).
+func store_delete_field(coll, field, val) {
+    if store_be == "mongo" {
+        d := mongo_delete(store_dbname(), coll, bson_finish(bson_str(bson_new(), field, val)))
+        return
+    }
+    store_sql("DELETE FROM " + coll + " WHERE " + field + " = '" + sql_esc(val) + "'")
+}
+
+func store_delete_field2(coll, f1, v1, f2, v2) {
+    if store_be == "mongo" {
+        q := bson_str(bson_str(bson_new(), f1, v1), f2, v2)
+        d := mongo_delete(store_dbname(), coll, bson_finish(q))
+        return
+    }
+    store_sql("DELETE FROM " + coll + " WHERE " + f1 + " = '" + sql_esc(v1) + "' AND " + f2 + " = '" + sql_esc(v2) + "'")
+}
+
+func sql_esc(s) (r) { r = replace(s, "'", "''") }
